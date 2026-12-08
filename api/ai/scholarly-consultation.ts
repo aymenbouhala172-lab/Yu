@@ -2,7 +2,7 @@ import { ThinkingLevel } from '@google/genai';
 import {
   setCorsHeaders,
   getGeminiClient,
-  SCHOLAR_SYSTEM_PROMPT,
+  buildScholarSystemInstruction,
   buildGeminiContents,
   isTransientOrQuotaError,
 } from '../geminiHelper.js';
@@ -20,7 +20,7 @@ export default async function handler(req: any, res: any) {
 
   // Parse body if it's a string
   const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
-  const { prompt, mode = 'thinking', lessonContext, chatHistory = [], stream = false } = body;
+  const { prompt, mode = 'thinking', lessonContext, chatHistory = [], sessionTitle, stream = false } = body;
 
   if (!prompt || typeof prompt !== 'string') {
     return res.status(400).json({ error: 'الرجاء إدخال سؤالك أو استفسارك الشرعي.' });
@@ -52,19 +52,21 @@ export default async function handler(req: any, res: any) {
     for (let i = 0; i < modelsToTry.length; i++) {
       const currentModel = modelsToTry[i];
       try {
-        let config: any = {
-          systemInstruction: `${SCHOLAR_SYSTEM_PROMPT}\nأنت الآن في مجلس المدارسة الشرعية العميقة والفورية. ابدأ مباشرة في بسط الجواب الفقهي والتأصيلي المفصل بالأدلة والتعليل دون تأخير.`,
+        const config: any = {
+          systemInstruction: buildScholarSystemInstruction(
+            mode,
+            lessonContext,
+            sessionTitle,
+            i === 0 ? 'stream' : 'fallback'
+          ),
         };
 
         if (mode === 'thinking' && currentModel === 'gemini-3.7-flash') {
           config.thinkingConfig = {
             thinkingLevel: ThinkingLevel.LOW,
           };
-        } else if (mode === 'search') {
-          config.systemInstruction = `${SCHOLAR_SYSTEM_PROMPT}\nأنت في وضع (البحث والتحري والتوثيق المعتمد). اذكر القرارات الفقهية والمصادر الموثقة.`;
-          if (currentModel === 'gemini-3.7-flash') {
-            config.tools = [{ googleSearch: {} }];
-          }
+        } else if (mode === 'search' && currentModel === 'gemini-3.7-flash') {
+          config.tools = [{ googleSearch: {} }];
         }
 
         const streamResponse = await client.models.generateContentStream({
@@ -124,7 +126,7 @@ export default async function handler(req: any, res: any) {
           model: 'gemini-3.7-flash',
           contents: contents,
           config: {
-            systemInstruction: `${SCHOLAR_SYSTEM_PROMPT}\nأنت الآن في وضع (الاستنباط والتحقيق والتحليل العقلي والشرعي العميق). أجب مباشرة إجابة وافية محررة بالأدلة والتفريع.`,
+            systemInstruction: buildScholarSystemInstruction('thinking', lessonContext, sessionTitle, 'standard'),
             thinkingConfig: {
               thinkingLevel: ThinkingLevel.LOW,
             },
@@ -141,7 +143,7 @@ export default async function handler(req: any, res: any) {
             model: 'gemini-3.1-flash-lite',
             contents: contents,
             config: {
-              systemInstruction: `${SCHOLAR_SYSTEM_PROMPT}\nأنت في وضع الاستنباط والتحقيق العلمي المؤصل.`,
+              systemInstruction: buildScholarSystemInstruction('thinking', lessonContext, sessionTitle, 'fallback'),
             },
           });
           return res.status(200).json({
@@ -157,7 +159,7 @@ export default async function handler(req: any, res: any) {
           model: 'gemini-3.7-flash',
           contents: contents,
           config: {
-            systemInstruction: `${SCHOLAR_SYSTEM_PROMPT}\nأنت في وضع (البحث والتحري والتوثيق). استخدم أداة البحث للتحقق من تخريج الأحاديث، وقرارات المجامع الفقهية وهيئات كبار العلماء والتوثيق المعاصر.`,
+            systemInstruction: buildScholarSystemInstruction('search', lessonContext, sessionTitle, 'standard'),
             tools: [{ googleSearch: {} }],
           },
         });
@@ -181,7 +183,7 @@ export default async function handler(req: any, res: any) {
             model: 'gemini-3.1-flash-lite',
             contents: contents,
             config: {
-              systemInstruction: SCHOLAR_SYSTEM_PROMPT,
+              systemInstruction: buildScholarSystemInstruction('search', lessonContext, sessionTitle, 'fallback'),
             },
           });
           return res.status(200).json({
@@ -202,7 +204,7 @@ export default async function handler(req: any, res: any) {
           model: 'gemini-3.7-flash',
           contents: contents,
           config: {
-            systemInstruction: `${SCHOLAR_SYSTEM_PROMPT}\nأنت في وضع (المعلم المباشر السريع). أجب بإيجاز ذكي وتركيز عالي، أو حاور الطالب بما يناسب سؤاله.`,
+            systemInstruction: buildScholarSystemInstruction('fast', lessonContext, sessionTitle, 'standard'),
           },
         });
 
@@ -216,7 +218,7 @@ export default async function handler(req: any, res: any) {
             model: 'gemini-3.1-flash-lite',
             contents: contents,
             config: {
-              systemInstruction: SCHOLAR_SYSTEM_PROMPT,
+              systemInstruction: buildScholarSystemInstruction('fast', lessonContext, sessionTitle, 'fallback'),
             },
           });
           return res.status(200).json({

@@ -33,8 +33,8 @@ export default async function handler(req: any, res: any) {
   }
 
   let cleanedText = cleanTextForSpeech(text);
-  if (cleanedText.length > 360) {
-    const sliced = cleanedText.slice(0, 360);
+  if (cleanedText.length > 900) {
+    const sliced = cleanedText.slice(0, 900);
     const lastPeriod = Math.max(
       sliced.lastIndexOf('.'),
       sliced.lastIndexOf('؟'),
@@ -42,7 +42,7 @@ export default async function handler(req: any, res: any) {
       sliced.lastIndexOf('،'),
       sliced.lastIndexOf('؛')
     );
-    cleanedText = lastPeriod > 100 ? sliced.slice(0, lastPeriod + 1) : sliced;
+    cleanedText = lastPeriod > 200 ? sliced.slice(0, lastPeriod + 1) : sliced;
   }
 
   if (!cleanedText) {

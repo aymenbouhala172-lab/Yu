@@ -22,7 +22,7 @@ import {
   ZoomOut 
 } from 'lucide-react';
 import { LessonContent, UserProgress } from '../types';
-import { fetchNaturalScholarAudio } from '../utils/speechEngine';
+import { fetchNaturalScholarAudio, splitTextIntoSpeechSegments } from '../utils/speechEngine';
 
 interface LessonViewerProps {
   lesson: LessonContent;
@@ -45,16 +45,17 @@ export const LessonViewer: React.FC<LessonViewerProps> = ({
   const [fontSizeLevel, setFontSizeLevel] = useState<'normal' | 'large' | 'xlarge'>('normal');
   const [activeTab, setActiveTab] = useState<'all' | 'explanation' | 'evidences' | 'rules' | 'doubts' | 'applications'>('all');
   const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
+  const lessonAudioSessionRef = useRef<number>(0);
 
   const isCompleted = progress.completedLessonIds.includes(lesson.id);
   const isBookmarked = progress.bookmarkedLessons.includes(lesson.id);
   const quizScore = progress.lessonQuizScores[lesson.id];
 
-  // Prepare focused, concise scholarly recitation text (~250-350 chars for rapid generation)
-  const textToRead = `${lesson.title}. الضابط المركزي: ${lesson.centralRule}. الخلاصة: ${lesson.goldenSummary.slice(0, 2).join('. ')}`;
+  const textToRead = `${lesson.title}. الضابط المركزي: ${lesson.centralRule}. الخلاصة: ${lesson.goldenSummary.join('. ')}`;
 
   useEffect(() => {
     return () => {
+      lessonAudioSessionRef.current += 1;
       if (audioPlayerRef.current) {
         audioPlayerRef.current.pause();
         audioPlayerRef.current = null;
@@ -62,42 +63,70 @@ export const LessonViewer: React.FC<LessonViewerProps> = ({
     };
   }, []);
 
-  // Natural Human Sheikh Recitation for reading summary or lesson text
+  // Natural Human Sheikh Recitation for reading full summary and rule sequentially
   const handleToggleAudio = async () => {
     if (isPlayingAudio) {
+      lessonAudioSessionRef.current += 1;
       if (audioPlayerRef.current) {
         audioPlayerRef.current.pause();
       }
       setIsPlayingAudio(false);
+      setIsLoadingAudio(false);
       return;
     }
 
+    const segments = splitTextIntoSpeechSegments(textToRead, 400);
+    if (segments.length === 0) return;
+
+    const token = ++lessonAudioSessionRef.current;
     setAudioError(null);
     setIsLoadingAudio(true);
 
-    try {
-      const res = await fetchNaturalScholarAudio(textToRead, 'charon');
-      setIsLoadingAudio(false);
+    if (!audioPlayerRef.current) {
+      audioPlayerRef.current = new Audio();
+    }
 
-      if (res.success && res.audioUrl) {
-        if (!audioPlayerRef.current) {
-          audioPlayerRef.current = new Audio();
-          audioPlayerRef.current.onended = () => setIsPlayingAudio(false);
+    const playAtIndex = async (idx: number) => {
+      if (lessonAudioSessionRef.current !== token) return;
+      if (idx >= segments.length) {
+        setIsPlayingAudio(false);
+        setIsLoadingAudio(false);
+        return;
+      }
+
+      try {
+        if (idx === 0) setIsLoadingAudio(true);
+        const res = await fetchNaturalScholarAudio(segments[idx], 'charon');
+        if (lessonAudioSessionRef.current !== token) return;
+        setIsLoadingAudio(false);
+
+        if (res.success && res.audioUrl && audioPlayerRef.current) {
+          // Prefetch next segment while current plays
+          if (idx + 1 < segments.length) {
+            fetchNaturalScholarAudio(segments[idx + 1], 'charon').catch(() => {});
+          }
+          audioPlayerRef.current.onended = () => playAtIndex(idx + 1);
           audioPlayerRef.current.onerror = () => {
             setIsPlayingAudio(false);
+            setIsLoadingAudio(false);
             setAudioError('تعذر تشغيل التسجيل الصوتي للشيخ.');
           };
+          audioPlayerRef.current.src = res.audioUrl;
+          await audioPlayerRef.current.play().catch(() => setIsPlayingAudio(false));
+          setIsPlayingAudio(true);
+        } else {
+          setIsPlayingAudio(false);
+          setAudioError(res.error || 'تعذر تشغيل تلاوة الشيخ، اضغط زر الاستماع لإعادة المحاولة.');
         }
-        audioPlayerRef.current.src = res.audioUrl;
-        await audioPlayerRef.current.play().catch(() => setIsPlayingAudio(false));
-        setIsPlayingAudio(true);
-      } else {
-        setAudioError(res.error || 'تعذر تشغيل تلاوة الشيخ، اضغط زر الاستماع لإعادة المحاولة.');
+      } catch {
+        if (lessonAudioSessionRef.current !== token) return;
+        setIsLoadingAudio(false);
+        setIsPlayingAudio(false);
+        setAudioError('حدث خطأ في الاتصال، يرجى إعادة المحاولة.');
       }
-    } catch {
-      setIsLoadingAudio(false);
-      setAudioError('حدث خطأ في الاتصال، يرجى إعادة المحاولة.');
-    }
+    };
+
+    await playAtIndex(0);
   };
 
   const getFontSizeClass = () => {

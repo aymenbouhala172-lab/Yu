@@ -14,6 +14,27 @@ export interface ScholarSession {
 
 const STORAGE_KEY = 'minhaj_scholar_history_v2';
 const LEGACY_STORAGE_KEY = 'minhaj_scholar_history_v1';
+const LAST_ACTIVE_SESSION_KEY = 'minhaj_scholar_active_session_v1';
+
+export function getLastActiveSessionId(): string | null {
+  try {
+    return localStorage.getItem(LAST_ACTIVE_SESSION_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setLastActiveSessionId(sessionId: string | null): void {
+  try {
+    if (sessionId) {
+      localStorage.setItem(LAST_ACTIVE_SESSION_KEY, sessionId);
+    } else {
+      localStorage.removeItem(LAST_ACTIVE_SESSION_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export function loadScholarHistory(): ScholarSession[] {
   try {

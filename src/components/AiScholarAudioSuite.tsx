@@ -28,6 +28,7 @@ interface AiScholarAudioSuiteProps {
   volume: number;
   isMuted: boolean;
   activeReadingTitle?: string;
+  segmentProgress?: { current: number; total: number } | null;
   onPlayLatest: () => void;
   onPlayEntireSession: () => void;
   onTogglePlayPause: () => void;
@@ -52,6 +53,7 @@ export const AiScholarAudioSuite: React.FC<AiScholarAudioSuiteProps> = ({
   volume,
   isMuted,
   activeReadingTitle,
+  segmentProgress,
   onPlayLatest,
   onPlayEntireSession,
   onTogglePlayPause,
@@ -64,7 +66,7 @@ export const AiScholarAudioSuite: React.FC<AiScholarAudioSuiteProps> = ({
   onDownloadAudio,
 }) => {
   const assistantMessages = messages.filter(
-    (m) => m.role === 'assistant' && m.content && m.content.trim().length > 0
+    (m) => m.role === 'assistant' && !m.isError && m.content && m.content.trim().length > 0
   );
 
   const formatTime = (secs: number) => {
@@ -183,14 +185,21 @@ export const AiScholarAudioSuite: React.FC<AiScholarAudioSuiteProps> = ({
               <div className="w-2.5 h-2.5 rounded-full bg-amber-500/50" />
             )}
 
-            <span className="text-xs font-tajawal text-amber-100/90 truncate max-w-[200px] sm:max-w-[280px]">
+            <span className="text-xs font-tajawal text-amber-100/90 truncate max-w-[220px] sm:max-w-[320px]">
               {isLoadingAudio ? (
                 <span className="flex items-center gap-1.5 text-amber-300 font-bold">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  جاري تحضير صوت الشيخ الطبيعي...
+                  {segmentProgress && segmentProgress.total > 1
+                    ? `جاري تحضير المقطع ${segmentProgress.current} من ${segmentProgress.total}...`
+                    : 'جاري تحضير صوت الشيخ الطبيعي...'}
                 </span>
               ) : activeReadingTitle ? (
-                activeReadingTitle
+                <span>
+                  {activeReadingTitle}
+                  {segmentProgress && segmentProgress.total > 1
+                    ? ` (المقطع ${segmentProgress.current} من ${segmentProgress.total})`
+                    : ''}
+                </span>
               ) : (
                 'جاهز لتلاوة وقراءة بيان الشيخ'
               )}

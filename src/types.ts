@@ -98,6 +98,8 @@ export interface ScholarMessage {
   thoughtProcess?: string;
   sources?: { title: string; uri: string }[];
   contextLessonId?: string;
+  isError?: boolean;
+  retryPrompt?: string;
 }
 
 export interface BoldDilemma {

@@ -47,6 +47,7 @@ export const SCHOLAR_SYSTEM_PROMPT = `
    - الأسئلة الفكرية وتفنيد الشبهات: انقض الشبهة ببرهان العقل والنقل الصريح بأدب ورفق وقوة حجة تسكن إليها النفوس.
    - الأسئلة التربوية والاستشارات الحياتية: بالحكمة والتربية والموعظة الحسنة.
 3. **الأسلوب والبيان:** لغة عربية فصيحة عذبة، واضحة، متواضعة، دافئة، مع الالتزام بالأدب النبوي، وضرب الأمثلة الميسرة، وختام الإجابة بخلاصة نافعة جامعة.
+4. **استحضار السياق والربط المستمر بالحوار:** استصحب دائماً مجريات الحوار السابق في هذه الجلسة كاملة، واربط جوابك اللاحق بما سبق تقريره أو طرحه من أسئلة واعتراضات وأمثلة؛ وإذا أجاب السائل على سؤالٍ اختبرتَه به فقيّم جوابه وعلّق عليه مباشرة، وإذا أشار إلى نقطة سابقة بضمير أو إشارة ("هذا"، "النقطة الثانية"، "ما الدليل؟"، "وضّح أكثر"، "فصّل") فارجع إلى سياق الكلام السابق بدقة دون نسيان أو إعادة استهلال من الصفر.
 `;
 
 // Helper to check if an error is transient (HTTP 503 UNAVAILABLE / quota, etc.)
@@ -76,34 +77,118 @@ export function isTransientOrQuotaError(err: any): boolean {
   );
 }
 
-// Build contents array with conversation history
-export function buildGeminiContents(prompt: string, chatHistory?: any[], lessonContext?: any): any[] {
-  const contents: any[] = [];
+const TRANSIENT_ERROR_PREFIXES = [
+  'عذراً، حدث تعثر مؤقت',
+  'حدث تعثر في معالجة السؤال',
+];
 
-  // Include previous dialogue turns if available
+// Build full system instruction including session topic and active lesson context
+export function buildScholarSystemInstruction(
+  mode: string,
+  lessonContext?: any,
+  sessionTitle?: string,
+  variant: 'stream' | 'standard' | 'fallback' = 'standard'
+): string {
+  const parts: string[] = [SCHOLAR_SYSTEM_PROMPT.trim()];
+
+  if (sessionTitle && sessionTitle !== 'استشارة شرعية جديدة') {
+    parts.push(`[موضوع الجلسة الحالية: ${sessionTitle}]`);
+  }
+
+  if (lessonContext && (lessonContext.lessonTitle || lessonContext.doorTitle || lessonContext.centralRule)) {
+    const contextLines = ['[سياق الدرس المرتبط بهذه الجلسة:]'];
+    if (lessonContext.doorTitle) contextLines.push(`- الباب: ${lessonContext.doorTitle}`);
+    if (lessonContext.lessonTitle) contextLines.push(`- الدرس: ${lessonContext.lessonTitle}`);
+    if (lessonContext.centralRule) contextLines.push(`- الضابط المركزي: ${lessonContext.centralRule}`);
+    contextLines.push('استحضر هذا السياق دائماً عند الحاجة أو عند متابعة الأسئلة المرتبطة بالدرس وضوابطه.');
+    parts.push(contextLines.join('\n'));
+  }
+
+  if (mode === 'search') {
+    if (variant === 'fallback') {
+      parts.push('أنت في وضع (البحث والتحري والتوثيق). اذكر القرارات الفقهية والمصادر الموثقة مع استحضار كامل سياق الحوار السابق.');
+    } else {
+      parts.push('أنت في وضع (البحث والتحري والتوثيق المعتمد). استخدم أداة البحث للتحقق من تخريج الأحاديث، وقرارات المجامع الفقهية وهيئات كبار العلماء والتوثيق المعاصر مع استحضار كامل سياق الحوار السابق.');
+    }
+  } else if (mode === 'fast') {
+    parts.push('أنت في وضع (المعلم المباشر السريع). أجب بإيجاز ذكي وتركيز عالٍ، أو حاور الطالب بما يناسب سؤاله وسياق النقاش السابق.');
+  } else {
+    if (variant === 'stream') {
+      parts.push('أنت الآن في مجلس المدارسة الشرعية العميقة والفورية. ابدأ مباشرة في بسط الجواب الفقهي والتأصيلي المفصل بالأدلة والتعليل مع ربطه بسياق الحوار السابق.');
+    } else if (variant === 'fallback') {
+      parts.push('أنت في وضع الاستنباط والتحقيق العلمي المؤصل مع استحضار كامل سياق الحوار السابق.');
+    } else {
+      parts.push('أنت الآن في وضع (الاستنباط والتحقيق والتحليل العقلي والشرعي العميق). أجب مباشرة إجابة وافية محررة بالأدلة والتفريع مع استحضار كامل سياق الحوار السابق.');
+    }
+  }
+
+  return parts.join('\n\n');
+}
+
+// Build contents array with validated, alternating conversation history
+export function buildGeminiContents(prompt: string, chatHistory?: any[], lessonContext?: any): any[] {
+  const normalizedHistory: { role: 'user' | 'model'; text: string }[] = [];
+
   if (chatHistory && Array.isArray(chatHistory) && chatHistory.length > 0) {
-    for (const msg of chatHistory) {
-      if (msg.role && msg.content) {
-        contents.push({
-          role: msg.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: String(msg.content) }],
-        });
+    // Preserve up to 30 turns; if longer, keep the initial topic anchor (first 2 turns) + latest 26 turns
+    const boundedHistory =
+      chatHistory.length > 30
+        ? [
+            ...chatHistory.slice(0, 2),
+            {
+              role: 'user',
+              content: '[تنبيه سياقي: تم اختصار بعض المداخلات الوسطى لطول الجلسة؛ هذه متابعة لنفس المسألة والحوار.]',
+            },
+            ...chatHistory.slice(-26),
+          ]
+        : chatHistory;
+
+    for (const msg of boundedHistory) {
+      if (!msg || typeof msg.content !== 'string') continue;
+      const trimmed = msg.content.trim();
+      if (!trimmed) continue;
+      if (TRANSIENT_ERROR_PREFIXES.some(prefix => trimmed.startsWith(prefix))) continue;
+
+      const normalizedRole: 'user' | 'model' =
+        msg.role === 'assistant' || msg.role === 'model' ? 'model' : 'user';
+
+      const last = normalizedHistory[normalizedHistory.length - 1];
+      if (last && last.role === normalizedRole) {
+        last.text = `${last.text}\n\n${trimmed}`;
+      } else {
+        normalizedHistory.push({ role: normalizedRole, text: trimmed });
       }
     }
   }
 
-  // Format current user question
-  let currentText = prompt;
-  if (lessonContext && lessonContext.lessonTitle && (prompt.includes('هذا الدرس') || prompt.includes('الضابط') || prompt.includes('الباب الحالي'))) {
-    currentText = `[سياق الدرس: ${lessonContext.doorTitle || ''} - ${lessonContext.lessonTitle}]\n${prompt}`;
+  // Gemini multi-turn contents must start with a 'user' turn
+  while (normalizedHistory.length > 0 && normalizedHistory[0].role === 'model') {
+    normalizedHistory.shift();
   }
 
-  contents.push({
-    role: 'user',
-    parts: [{ text: currentText }],
-  });
+  let currentText = prompt.trim();
+  if (
+    lessonContext &&
+    lessonContext.lessonTitle &&
+    (currentText.includes('هذا الدرس') || currentText.includes('الضابط') || currentText.includes('الباب الحالي'))
+  ) {
+    currentText = `[سياق الدرس: ${lessonContext.doorTitle || ''} - ${lessonContext.lessonTitle}]\n${currentText}`;
+  }
 
-  return contents;
+  // Avoid consecutive 'user' turns if the previous prompt did not have a saved model reply
+  const lastTurn = normalizedHistory[normalizedHistory.length - 1];
+  if (lastTurn && lastTurn.role === 'user') {
+    if (lastTurn.text !== currentText) {
+      lastTurn.text = `${lastTurn.text}\n\n${currentText}`;
+    }
+  } else {
+    normalizedHistory.push({ role: 'user', text: currentText });
+  }
+
+  return normalizedHistory.map(turn => ({
+    role: turn.role,
+    parts: [{ text: turn.text }],
+  }));
 }
 
 // Convert Raw PCM 16-bit 24000Hz to standard WAV Buffer

@@ -52,45 +52,157 @@ export function sanitizeArabicForSpeech(text: string): string {
     .trim();
 }
 
+function hashSpeechText(str: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
 /**
- * Extracts concise scholarly speech text (~200-350 chars) for high-speed voice synthesis
+ * Splits full Arabic text into natural sentence/clause segments (~380-440 chars)
+ * so the scholar reads the entire answer seamlessly from start to finish.
  */
-export function extractScholarSpeechText(text: string): string {
-  if (!text) return '';
+export function splitTextIntoSpeechSegments(text: string, maxChars = 400): string[] {
   const sanitized = sanitizeArabicForSpeech(text);
-  if (sanitized.length <= 350) {
-    return sanitized;
+  if (!sanitized) return [];
+  if (sanitized.length <= maxChars) return [sanitized];
+
+  const segments: string[] = [];
+  let remaining = sanitized;
+
+  while (remaining.length > maxChars) {
+    const window = remaining.slice(0, maxChars + 40);
+    let splitIdx = Math.max(
+      window.lastIndexOf('. '),
+      window.lastIndexOf('؟ '),
+      window.lastIndexOf('! '),
+      window.lastIndexOf('.\n'),
+      window.lastIndexOf('؟\n'),
+      window.lastIndexOf('!\n')
+    );
+
+    if (splitIdx < Math.floor(maxChars * 0.4)) {
+      splitIdx = Math.max(
+        window.lastIndexOf('؛ '),
+        window.lastIndexOf('، '),
+        window.lastIndexOf(': ')
+      );
+    }
+
+    if (splitIdx < Math.floor(maxChars * 0.3)) {
+      splitIdx = window.lastIndexOf(' ');
+    }
+
+    if (splitIdx <= 0) {
+      splitIdx = maxChars;
+    }
+
+    const chunk = remaining.slice(0, splitIdx + 1).trim();
+    if (chunk) {
+      segments.push(chunk);
+    }
+    remaining = remaining.slice(splitIdx + 1).trim();
   }
-  
-  const sliced = sanitized.slice(0, 380);
-  const lastBoundary = Math.max(
-    sliced.lastIndexOf('. '),
-    sliced.lastIndexOf('! '),
-    sliced.lastIndexOf('؟ '),
-    sliced.lastIndexOf('.\n'),
-    sliced.lastIndexOf('، '),
-    sliced.lastIndexOf('؛ ')
+
+  if (remaining) {
+    segments.push(remaining);
+  }
+
+  return segments;
+}
+
+/**
+ * Merges multiple 24kHz mono 16-bit WAV data URLs into one playable/downloadable WAV data URL.
+ */
+export function mergeWavDataUrls(wavDataUrls: (string | null | undefined)[]): string | null {
+  const valid = wavDataUrls.filter(
+    (u): u is string => typeof u === 'string' && u.startsWith('data:audio/wav;base64,')
   );
-  if (lastBoundary > 120) {
-    return sliced.slice(0, lastBoundary + 1).trim();
+  if (valid.length === 0) return null;
+  if (valid.length === 1) return valid[0];
+
+  const pcmChunks: Uint8Array[] = [];
+  let totalPcmBytes = 0;
+
+  for (const dataUrl of valid) {
+    const base64 = dataUrl.split(',')[1];
+    if (!base64) continue;
+    const binaryStr = atob(base64);
+    if (binaryStr.length <= 44) continue;
+    const pcmLen = binaryStr.length - 44;
+    const chunk = new Uint8Array(pcmLen);
+    for (let i = 0; i < pcmLen; i++) {
+      chunk[i] = binaryStr.charCodeAt(44 + i);
+    }
+    pcmChunks.push(chunk);
+    totalPcmBytes += pcmLen;
   }
-  return sliced.trim();
+
+  if (totalPcmBytes === 0) return valid[0];
+
+  const wavBuffer = new ArrayBuffer(44 + totalPcmBytes);
+  const view = new DataView(wavBuffer);
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  const sampleRate = 24000;
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+  const blockAlign = numChannels * (bitsPerSample / 8);
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + totalPcmBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeStr(36, 'data');
+  view.setUint32(40, totalPcmBytes, true);
+
+  const outBytes = new Uint8Array(wavBuffer);
+  let offset = 44;
+  for (const chunk of pcmChunks) {
+    outBytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < outBytes.length; i += step) {
+    binary += String.fromCharCode(...outBytes.subarray(i, i + step));
+  }
+  return `data:audio/wav;base64,${btoa(binary)}`;
+}
+
+export function extractScholarSpeechText(text: string): string {
+  return sanitizeArabicForSpeech(text);
 }
 
 export function getAudioCacheKey(text: string, voice: StudioVoicePersona): string {
-  const speechText = extractScholarSpeechText(text);
-  const snippet = speechText.slice(0, 80);
-  return `${voice}_scholar_${snippet}_${speechText.length}`;
+  const speechText = sanitizeArabicForSpeech(text);
+  return `${voice}_scholar_${hashSpeechText(speechText)}_${speechText.length}`;
 }
 
 /**
- * Fetch Studio human audio from backend Gemini AI TTS
+ * Fetch Studio human audio from backend Gemini AI TTS for a speech segment
  */
 export async function fetchNaturalScholarAudio(
   text: string,
   voice: StudioVoicePersona = 'charon'
 ): Promise<{ success: boolean; audioUrl?: string; error?: string; retryAfterSeconds?: number }> {
-  const speechText = extractScholarSpeechText(text);
+  const speechText = sanitizeArabicForSpeech(text);
   if (!speechText) {
     return { success: false, error: 'النص فارغ' };
   }

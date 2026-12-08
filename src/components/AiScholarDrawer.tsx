@@ -34,13 +34,15 @@ import {
   loadScholarHistory, 
   saveScholarHistory, 
   ScholarSession, 
-  createNewScholarSession 
+  createNewScholarSession,
+  getLastActiveSessionId,
+  setLastActiveSessionId
 } from '../utils/scholarHistory';
 import { AiScholarAudioSuite } from './AiScholarAudioSuite';
 import { 
   StudioVoicePersona, 
-  sanitizeArabicForSpeech, 
-  clientAudioCache,
+  splitTextIntoSpeechSegments,
+  mergeWavDataUrls,
   fetchNaturalScholarAudio
 } from '../utils/speechEngine';
 
@@ -53,6 +55,43 @@ interface AiScholarDrawerProps {
   startWithHistoryOpen?: boolean;
 }
 
+const DEFAULT_WELCOME_MESSAGE = (): ScholarMessage => ({
+  id: 'welcome',
+  role: 'assistant',
+  content: `السلام عليكم ورحمة الله وبركاته، مرحباً بك يا طالب العلم في مجلس المدارسة والتفقه الشرعي.
+
+أنا معلمك ومساعدك الشرعي، يسعدني الإجابة عن استشكالاتك، تفكيك الشبهات المعاصرة، وإيراد الأدلة الشرعية ووجوه الاستدلال والضوابط الفقهية بدقة وتأصيل رصين.
+
+لكل مسألة تطرحها هنا سجلٌّ خاص ومستقل يُحفظ تلقائياً في "سجل المدارسة"، لتتمكن من الرجوع إلى كل استشارة على حِدة بكل ترتيب ووضوح.
+
+تفضل بكتابة سؤالك في خانة السؤال السفلية، وستظهر لك الإجابة هنا مفصلة ومريحة للقراءة والتأمل.`,
+  timestamp: new Date().toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' }),
+  mode: 'thinking',
+});
+
+const TRANSIENT_ERROR_PREFIXES = [
+  'عذراً، حدث تعثر مؤقت',
+  'حدث تعثر في معالجة السؤال',
+];
+
+function buildOutgoingChatHistory(msgs: ScholarMessage[]) {
+  const validMsgs = msgs.filter((m) => {
+    if (m.id === 'welcome' || m.id.startsWith('welcome-') || m.isError) return false;
+    const text = (m.content || '').trim();
+    if (!text) return false;
+    if (TRANSIENT_ERROR_PREFIXES.some((prefix) => text.startsWith(prefix))) return false;
+    return true;
+  });
+
+  // Keep generous context window (up to 40 turns, preserving initial anchor if exceeded)
+  const bounded =
+    validMsgs.length > 40
+      ? [...validMsgs.slice(0, 2), ...validMsgs.slice(-38)]
+      : validMsgs;
+
+  return bounded.map((m) => ({ role: m.role, content: m.content }));
+}
+
 export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
   isOpen,
   onClose,
@@ -61,43 +100,54 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
   initialPrompt,
   startWithHistoryOpen,
 }) => {
-  // History State
-  const [history, setHistory] = useState<ScholarSession[]>(loadScholarHistory());
+  // History State & Restore Last Active Session (unless opening with a specific new dilemma prompt)
+  const [history, setHistory] = useState<ScholarSession[]>(() => loadScholarHistory());
   const [isHistoryOpen, setIsHistoryOpen] = useState(startWithHistoryOpen || false);
   const [searchQuery, setSearchQuery] = useState('');
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitleText, setEditingTitleText] = useState('');
 
+  const initialRestoredSession = React.useMemo(() => {
+    if (initialPrompt || startWithHistoryOpen) return null;
+    const lastId = getLastActiveSessionId();
+    if (!lastId) return null;
+    const saved = loadScholarHistory();
+    return saved.find((s) => s.id === lastId) || null;
+  }, []);
+
   // Active Session State
-  const [currentSessionId, setCurrentSessionId] = useState<string>(() => `session-${Date.now()}`);
-  const [currentSessionTitle, setCurrentSessionTitle] = useState<string>('استشارة شرعية جديدة');
+  const [currentSessionId, setCurrentSessionId] = useState<string>(
+    () => initialRestoredSession?.id || `session-${Date.now()}`
+  );
+  const [currentSessionTitle, setCurrentSessionTitle] = useState<string>(
+    () => initialRestoredSession?.title || 'استشارة شرعية جديدة'
+  );
   
-  const [messages, setMessages] = useState<ScholarMessage[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      content: `السلام عليكم ورحمة الله وبركاته، مرحباً بك يا طالب العلم في مجلس المدارسة والتفقه الشرعي.
-
-أنا معلمك ومساعدك الشرعي، يسعدني الإجابة عن استشكالاتك، تفكيك الشبهات المعاصرة، وإيراد الأدلة الشرعية ووجوه الاستدلال والضوابط الفقهية بدقة وتأصيل رصين.
-
-لكل مسألة تطرحها هنا سجلٌّ خاص ومستقل يُحفظ تلقائياً في "سجل المدارسة"، لتتمكن من الرجوع إلى كل استشارة على حِدة بكل ترتيب ووضوح.
-
-تفضل بكتابة سؤالك في خانة السؤال السفلية، وستظهر لك الإجابة هنا مفصلة ومريحة للقراءة والتأمل.`,
-      timestamp: new Date().toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' }),
-      mode: 'thinking',
-    },
-  ]);
+  const [messages, setMessages] = useState<ScholarMessage[]>(
+    () => initialRestoredSession?.messages?.length ? initialRestoredSession.messages : [DEFAULT_WELCOME_MESSAGE()]
+  );
+  const messagesRef = useRef<ScholarMessage[]>(messages);
 
   const [inputPrompt, setInputPrompt] = useState(initialPrompt || '');
-  const [selectedMode, setSelectedMode] = useState<'thinking' | 'search' | 'fast'>('thinking');
+  const [selectedMode, setSelectedMode] = useState<'thinking' | 'search' | 'fast'>(
+    () => initialRestoredSession?.mode || 'thinking'
+  );
   const [fontSize, setFontSize] = useState<'normal' | 'large' | 'xlarge' | 'huge'>('xlarge');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const [linkToLessonContext, setLinkToLessonContext] = useState<boolean>(true);
 
-  // Audio Recitation Suite State (Pure Natural Sheikh Voice)
+  // Audio Recitation Suite State (Pure Natural Sheikh Voice - Full Text Seamless Playback)
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const playbackSessionRef = useRef<number>(0);
+  const audioSegmentsRef = useRef<string[]>([]);
+  const segmentUrlsRef = useRef<(string | null)[]>([]);
+  const segmentPromisesRef = useRef<(Promise<{ success: boolean; audioUrl?: string; error?: string; retryAfterSeconds?: number }> | null)[]>([]);
+  const currentSegmentIndexRef = useRef<number>(0);
+  const isAdvancingSegmentRef = useRef<boolean>(false);
+  const onSegmentEndedRef = useRef<() => void>(() => {});
+  const [segmentProgress, setSegmentProgress] = useState<{ current: number; total: number } | null>(null);
   const [currentAudioUrl, setCurrentAudioUrl] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [isLoadingAudio, setIsLoadingAudio] = useState<boolean>(false);
@@ -117,6 +167,12 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
   } | null>(null);
 
   const stopAllAudio = useCallback(() => {
+    playbackSessionRef.current += 1;
+    isAdvancingSegmentRef.current = false;
+    audioSegmentsRef.current = [];
+    segmentUrlsRef.current = [];
+    segmentPromisesRef.current = [];
+    currentSegmentIndexRef.current = 0;
     if (audioRef.current) {
       try {
         audioRef.current.pause();
@@ -128,6 +184,7 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
     setIsPlaying(false);
     setIsLoadingAudio(false);
     setActiveReadingMessageId(null);
+    setSegmentProgress(null);
   }, []);
 
   // Initialize and bind audio event listeners
@@ -142,12 +199,17 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
       setDuration(audio.duration || 0);
     };
     const handleEnded = () => {
-      setIsPlaying(false);
-      setCurrentTime(0);
-      setActiveReadingMessageId(null);
+      onSegmentEndedRef.current();
     };
-    const handlePlay = () => setIsPlaying(true);
-    const handlePause = () => setIsPlaying(false);
+    const handlePlay = () => {
+      isAdvancingSegmentRef.current = false;
+      setIsPlaying(true);
+    };
+    const handlePause = () => {
+      if (!isAdvancingSegmentRef.current && !audio.ended) {
+        setIsPlaying(false);
+      }
+    };
 
     audio.addEventListener('timeupdate', handleTimeUpdate);
     audio.addEventListener('loadedmetadata', handleLoadedMetadata);
@@ -182,6 +244,14 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
   }, [initialPrompt]);
 
   useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  useEffect(() => {
+    setLastActiveSessionId(currentSessionId);
+  }, [currentSessionId]);
+
+  useEffect(() => {
     if (isOpen) {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
@@ -198,7 +268,7 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
           ? currentSessionTitle 
           : (firstUserText.length > 55 ? firstUserText.substring(0, 52) + '...' : firstUserText || 'مسألة فقهية');
         
-        const lastAssistantMsg = [...messages].reverse().find(m => m.role === 'assistant');
+        const lastAssistantMsg = [...messages].reverse().find(m => m.role === 'assistant' && !m.isError);
         const preview = lastAssistantMsg?.content ? lastAssistantMsg.content.substring(0, 100) + '...' : undefined;
 
         let updated = [...prev];
@@ -236,7 +306,9 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
       (linkToLessonContext && currentLesson) ? currentLesson.title : undefined
     );
     setCurrentSessionId(newSession.id);
+    setLastActiveSessionId(newSession.id);
     setCurrentSessionTitle(newSession.title);
+    messagesRef.current = newSession.messages;
     setMessages(newSession.messages);
     setIsHistoryOpen(false);
   };
@@ -244,7 +316,9 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
   // Load an existing distinct conversation
   const handleLoadSession = (session: ScholarSession) => {
     setCurrentSessionId(session.id);
+    setLastActiveSessionId(session.id);
     setCurrentSessionTitle(session.title);
+    messagesRef.current = session.messages;
     setMessages(session.messages);
     if (session.mode) {
       setSelectedMode(session.mode);
@@ -299,49 +373,169 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
     setTimeout(() => setCopiedId(null), 2000);
   };
 
-  // Natural Sheikh Audio Player (Pure Studio AI Voice)
-  const playNaturalAudio = useCallback(async (text: string, title?: string, messageId?: string) => {
-    try {
-      setIsLoadingAudio(true);
-      setActiveReadingTitle(title || 'تلاوة بيان الشيخ بصوت طبيعي');
-      setActiveReadingMessageId(messageId || null);
-      setLastReadText(text);
-      setAudioNotice(null);
-
-      // Request authentic Studio Sheikh voice
-      const res = await fetchNaturalScholarAudio(text, selectedVoice);
-      if (res.success && res.audioUrl) {
-        setCurrentAudioUrl(res.audioUrl);
-        if (audioRef.current) {
-          audioRef.current.src = res.audioUrl;
-          audioRef.current.playbackRate = playbackSpeed;
-          audioRef.current.volume = isMuted ? 0 : volume;
-          await audioRef.current.play().catch(e => console.warn('Audio play error:', e));
+  const getOrFetchSegmentAudio = useCallback(
+    (idx: number, token: number, voice: StudioVoicePersona) => {
+      const cachedUrl = segmentUrlsRef.current[idx];
+      if (cachedUrl) {
+        return Promise.resolve({ success: true, audioUrl: cachedUrl });
+      }
+      const existingPromise = segmentPromisesRef.current[idx];
+      if (existingPromise) {
+        return existingPromise;
+      }
+      const segmentText = audioSegmentsRef.current[idx];
+      if (!segmentText) {
+        return Promise.resolve({ success: false, error: 'النص فارغ' });
+      }
+      const promise = fetchNaturalScholarAudio(segmentText, voice).then((res) => {
+        if (playbackSessionRef.current === token && res.success && res.audioUrl) {
+          segmentUrlsRef.current[idx] = res.audioUrl;
         }
-        setIsPlaying(true);
-        setAudioNotice(null);
-      } else {
+        return res;
+      });
+      segmentPromisesRef.current[idx] = promise;
+      return promise;
+    },
+    []
+  );
+
+  const prefetchRemainingSegments = useCallback(
+    async (startIdx: number, token: number, voice: StudioVoicePersona) => {
+      const total = audioSegmentsRef.current.length;
+      for (let i = startIdx; i < total; i++) {
+        if (playbackSessionRef.current !== token) return;
+        if (!segmentUrlsRef.current[i]) {
+          const res = await getOrFetchSegmentAudio(i, token, voice);
+          if (playbackSessionRef.current !== token) return;
+          if (!res.success && res.retryAfterSeconds) {
+            await new Promise((r) => setTimeout(r, Math.min(res.retryAfterSeconds! * 1000, 6000)));
+            if (playbackSessionRef.current !== token) return;
+            segmentPromisesRef.current[i] = null;
+            await getOrFetchSegmentAudio(i, token, voice);
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
+    },
+    [getOrFetchSegmentAudio]
+  );
+
+  const playSegmentAtIndex = useCallback(
+    async (idx: number, token: number, voice: StudioVoicePersona) => {
+      if (playbackSessionRef.current !== token) return;
+      const total = audioSegmentsRef.current.length;
+      if (idx >= total) {
+        isAdvancingSegmentRef.current = false;
+        setIsPlaying(false);
+        setIsLoadingAudio(false);
+        setCurrentTime(0);
+        setActiveReadingMessageId(null);
+        setSegmentProgress(null);
+        return;
+      }
+
+      currentSegmentIndexRef.current = idx;
+      setSegmentProgress(total > 1 ? { current: idx + 1, total } : null);
+
+      if (!segmentUrlsRef.current[idx]) {
+        setIsLoadingAudio(true);
+      }
+
+      try {
+        let res = await getOrFetchSegmentAudio(idx, token, voice);
+        if (playbackSessionRef.current !== token) return;
+
+        if (!res.success && res.retryAfterSeconds) {
+          await new Promise((r) => setTimeout(r, Math.min(res.retryAfterSeconds * 1000, 5000)));
+          if (playbackSessionRef.current !== token) return;
+          segmentPromisesRef.current[idx] = null;
+          res = await getOrFetchSegmentAudio(idx, token, voice);
+          if (playbackSessionRef.current !== token) return;
+        }
+
+        setIsLoadingAudio(false);
+
+        if (res.success && res.audioUrl) {
+          setCurrentAudioUrl(res.audioUrl);
+          if (audioRef.current) {
+            isAdvancingSegmentRef.current = true;
+            audioRef.current.src = res.audioUrl;
+            audioRef.current.playbackRate = playbackSpeed;
+            audioRef.current.volume = isMuted ? 0 : volume;
+            audioRef.current.muted = isMuted;
+            await audioRef.current.play().catch((e) => {
+              isAdvancingSegmentRef.current = false;
+              console.warn('Audio play error:', e);
+            });
+          }
+          setIsPlaying(true);
+          setAudioNotice(null);
+        } else {
+          isAdvancingSegmentRef.current = false;
+          setIsPlaying(false);
+          setActiveReadingMessageId(null);
+          setAudioNotice({
+            message: res.error || 'تعذر استدعاء صوت الشيخ في هذه اللحظة، اضغط إعادة المحاولة.',
+            type: 'error',
+            canRetry: true,
+          });
+        }
+      } catch (err) {
+        console.error('Audio segment playback error:', err);
+        if (playbackSessionRef.current !== token) return;
+        isAdvancingSegmentRef.current = false;
+        setIsLoadingAudio(false);
         setIsPlaying(false);
         setActiveReadingMessageId(null);
         setAudioNotice({
-          message: res.error || 'تعذر استدعاء صوت الشيخ في هذه اللحظة، اضغط إعادة المحاولة.',
-          type: 'warning',
+          message: 'حدث خطأ في الاتصال بمحرك صوت الشيخ، يرجى إعادة المحاولة.',
+          type: 'error',
           canRetry: true,
         });
       }
-    } catch (err: any) {
-      console.error('Audio recitation error:', err);
-      setIsPlaying(false);
-      setActiveReadingMessageId(null);
-      setAudioNotice({
-        message: 'حدث خطأ في الاتصال بمحرك صوت الشيخ، يرجى إعادة المحاولة.',
-        type: 'error',
-        canRetry: true,
-      });
-    } finally {
-      setIsLoadingAudio(false);
+    },
+    [getOrFetchSegmentAudio, playbackSpeed, volume, isMuted]
+  );
+
+  useEffect(() => {
+    onSegmentEndedRef.current = () => {
+      const token = playbackSessionRef.current;
+      const nextIdx = currentSegmentIndexRef.current + 1;
+      if (nextIdx < audioSegmentsRef.current.length) {
+        isAdvancingSegmentRef.current = true;
+        playSegmentAtIndex(nextIdx, token, selectedVoice);
+      } else {
+        isAdvancingSegmentRef.current = false;
+        setIsPlaying(false);
+        setCurrentTime(0);
+        setActiveReadingMessageId(null);
+        setSegmentProgress(null);
+      }
+    };
+  }, [playSegmentAtIndex, selectedVoice]);
+
+  // Natural Sheikh Audio Player (Pure Studio AI Voice - Reads Full Text Sequentially)
+  const playNaturalAudio = useCallback(async (text: string, title?: string, messageId?: string) => {
+    const segments = splitTextIntoSpeechSegments(text, 400);
+    if (segments.length === 0) return;
+
+    const token = ++playbackSessionRef.current;
+    audioSegmentsRef.current = segments;
+    segmentUrlsRef.current = new Array(segments.length).fill(null);
+    segmentPromisesRef.current = new Array(segments.length).fill(null);
+    currentSegmentIndexRef.current = 0;
+
+    setActiveReadingTitle(title || 'تلاوة بيان الشيخ بصوت طبيعي');
+    setActiveReadingMessageId(messageId || null);
+    setLastReadText(text);
+    setAudioNotice(null);
+    setSegmentProgress(segments.length > 1 ? { current: 1, total: segments.length } : null);
+
+    await playSegmentAtIndex(0, token, selectedVoice);
+    if (playbackSessionRef.current === token && segments.length > 1) {
+      prefetchRemainingSegments(1, token, selectedVoice);
     }
-  }, [selectedVoice, playbackSpeed, volume, isMuted]);
+  }, [playSegmentAtIndex, prefetchRemainingSegments, selectedVoice]);
 
   // Audio Playback Toggle / Trigger Handler
   const handlePlayAudioText = useCallback(async (text: string, title?: string, messageId?: string) => {
@@ -370,7 +564,7 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
   }, [activeReadingMessageId, isPlaying, currentAudioUrl, stopAllAudio, playNaturalAudio]);
 
   const handlePlayLatest = () => {
-    const assistantMsgs = messages.filter(m => m.role === 'assistant' && m.content && m.content.trim().length > 0);
+    const assistantMsgs = messages.filter(m => m.role === 'assistant' && !m.isError && m.content && m.content.trim().length > 0);
     const latest = assistantMsgs[assistantMsgs.length - 1];
     if (latest) {
       handlePlayAudioText(latest.content, 'تلاوة الجواب الأخير للشيخ', latest.id);
@@ -378,7 +572,7 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
   };
 
   const handlePlayEntireSession = () => {
-    const assistantMsgs = messages.filter(m => m.role === 'assistant' && m.content && m.content.trim().length > 0);
+    const assistantMsgs = messages.filter(m => m.role === 'assistant' && !m.isError && m.content && m.content.trim().length > 0);
     if (assistantMsgs.length === 0) return;
     const compiled = assistantMsgs.map((m, idx) => `البيان رقم ${idx + 1}: ${m.content}`).join('\n\n');
     handlePlayAudioText(compiled, 'تلاوة كامل مجالس المدارسة', 'entire-session');
@@ -450,47 +644,26 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
   };
 
   const handleDownloadAudio = () => {
-    if (!currentAudioUrl) return;
+    const mergedUrl = mergeWavDataUrls(segmentUrlsRef.current) || currentAudioUrl;
+    if (!mergedUrl) return;
     const a = document.createElement('a');
-    a.href = currentAudioUrl;
+    a.href = mergedUrl;
     a.download = `bayan-al-sheikh-${Date.now()}.wav`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
   };
 
-  const handleSendMessage = async (customText?: string) => {
-    const textToSend = customText || inputPrompt.trim();
-    if (!textToSend || isLoading) return;
-
-    // Auto-update title on first question if not renamed
-    if (messages.filter(m => m.role === 'user').length === 0 && currentSessionTitle === 'استشارة شرعية جديدة') {
-      const newTitle = textToSend.length > 55 ? textToSend.substring(0, 52) + '...' : textToSend;
-      setCurrentSessionTitle(newTitle);
-    }
-
-    const userMsg: ScholarMessage = {
-      id: `user-${Date.now()}`,
-      role: 'user',
-      content: textToSend,
-      timestamp: new Date().toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' }),
-      contextLessonId: linkToLessonContext ? currentLesson?.id : undefined,
-    };
-
-    const assistantMsgId = `assistant-${Date.now()}`;
-    const initialAssistantMsg: ScholarMessage = {
-      id: assistantMsgId,
-      role: 'assistant',
-      content: '',
-      timestamp: new Date().toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' }),
-      mode: selectedMode,
-    };
-
-    setMessages(prev => [...prev, userMsg, initialAssistantMsg]);
-    setInputPrompt('');
+  const executeScholarRequest = async (
+    targetAssistantMsgId: string,
+    textToSend: string,
+    historySnapshot: { role: 'user' | 'assistant'; content: string }[],
+    effectiveTitle: string,
+    activeLessonContext?: { doorTitle?: string; lessonTitle: string; centralRule?: string }
+  ) => {
     setIsLoading(true);
-
     let accumulatedText = '';
+
     try {
       const response = await fetch('/api/ai/scholarly-consultation/stream', {
         method: 'POST',
@@ -498,15 +671,9 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
         body: JSON.stringify({
           prompt: textToSend,
           mode: selectedMode,
-          lessonContext: (linkToLessonContext && currentLesson) ? {
-            doorTitle,
-            lessonTitle: currentLesson.title,
-            centralRule: currentLesson.centralRule,
-          } : undefined,
-          chatHistory: messages
-            .filter(m => m.id !== 'welcome' && !m.id.startsWith('welcome-') && m.content && m.content.trim().length > 0)
-            .slice(-6)
-            .map(m => ({ role: m.role, content: m.content })),
+          sessionTitle: effectiveTitle,
+          lessonContext: activeLessonContext,
+          chatHistory: historySnapshot,
         }),
       });
 
@@ -518,6 +685,7 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
       let accumulatedSources: any[] = [];
+      let streamReturnedError = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -537,19 +705,30 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
               if (parsed.text) {
                 accumulatedText += parsed.text;
                 setMessages(prev =>
-                  prev.map(m => (m.id === assistantMsgId ? { ...m, content: accumulatedText } : m))
+                  prev.map(m => (m.id === targetAssistantMsgId ? {
+                    ...m,
+                    content: accumulatedText,
+                    isError: false,
+                    retryPrompt: undefined,
+                  } : m))
                 );
               }
               if (parsed.sources) {
                 accumulatedSources = parsed.sources;
                 setMessages(prev =>
-                  prev.map(m => (m.id === assistantMsgId ? { ...m, sources: accumulatedSources } : m))
+                  prev.map(m => (m.id === targetAssistantMsgId ? { ...m, sources: accumulatedSources } : m))
                 );
               }
               if (parsed.error && !accumulatedText) {
+                streamReturnedError = true;
                 accumulatedText = parsed.error;
                 setMessages(prev =>
-                  prev.map(m => (m.id === assistantMsgId ? { ...m, content: accumulatedText } : m))
+                  prev.map(m => (m.id === targetAssistantMsgId ? {
+                    ...m,
+                    content: accumulatedText,
+                    isError: true,
+                    retryPrompt: textToSend,
+                  } : m))
                 );
               }
             } catch (jsonErr) {
@@ -559,28 +738,28 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
         }
       }
 
-      // If empty after stream, try fallback
-      if (!accumulatedText.trim()) {
+      // If empty after stream, try fallback with the exact same historySnapshot
+      if (!accumulatedText.trim() && !streamReturnedError) {
         const fallbackRes = await fetch('/api/ai/scholarly-consultation', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             prompt: textToSend,
             mode: selectedMode,
-            lessonContext: (linkToLessonContext && currentLesson) ? {
-              doorTitle,
-              lessonTitle: currentLesson.title,
-              centralRule: currentLesson.centralRule,
-            } : undefined,
-            chatHistory: messages.filter(m => m.id !== 'welcome' && !m.id.startsWith('welcome-')).slice(-6).map(m => ({ role: m.role, content: m.content })),
+            sessionTitle: effectiveTitle,
+            lessonContext: activeLessonContext,
+            chatHistory: historySnapshot,
           }),
         });
         const fallbackData = await fallbackRes.json();
+        const isErrReply = !fallbackRes.ok || (!fallbackData.reply && Boolean(fallbackData.error));
         setMessages(prev =>
-          prev.map(m => (m.id === assistantMsgId ? {
+          prev.map(m => (m.id === targetAssistantMsgId ? {
             ...m,
             content: fallbackData.reply || fallbackData.error || 'بارك الله فيك ونفع بك.',
             sources: fallbackData.sources || [],
+            isError: isErrReply,
+            retryPrompt: isErrReply ? textToSend : undefined,
           } : m))
         );
       }
@@ -593,33 +772,135 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
           body: JSON.stringify({
             prompt: textToSend,
             mode: selectedMode,
-            lessonContext: (linkToLessonContext && currentLesson) ? {
-              doorTitle,
-              lessonTitle: currentLesson.title,
-              centralRule: currentLesson.centralRule,
-            } : undefined,
-            chatHistory: messages.filter(m => m.id !== 'welcome' && !m.id.startsWith('welcome-')).slice(-6).map(m => ({ role: m.role, content: m.content })),
+            sessionTitle: effectiveTitle,
+            lessonContext: activeLessonContext,
+            chatHistory: historySnapshot,
           }),
         });
         const fallbackData = await fallbackRes.json();
+        const isErrReply = !fallbackRes.ok || (!fallbackData.reply && Boolean(fallbackData.error));
         setMessages(prev =>
-          prev.map(m => (m.id === assistantMsgId ? {
+          prev.map(m => (m.id === targetAssistantMsgId ? {
             ...m,
             content: fallbackData.reply || fallbackData.error || 'بارك الله فيك ونفع بك.',
             sources: fallbackData.sources || [],
+            isError: isErrReply,
+            retryPrompt: isErrReply ? textToSend : undefined,
           } : m))
         );
       } catch (finalErr) {
         setMessages(prev =>
-          prev.map(m => (m.id === assistantMsgId ? {
+          prev.map(m => (m.id === targetAssistantMsgId ? {
             ...m,
-            content: 'عذراً، حدث تعثر مؤقت في معالجة الاستفسار. يرجى إعادة إرسال السؤال وسيجيب الشيخ مباشرة.',
+            content: 'عذراً، حدث تعثر مؤقت في معالجة الاستفسار. يمكنك الضغط على «إعادة المحاولة» بالأسفل دون إعادة كتابة سؤالك.',
+            isError: true,
+            retryPrompt: textToSend,
           } : m))
         );
       }
     } finally {
       setIsLoading(false);
     }
+  };
+
+  const handleSendMessage = async (customText?: string) => {
+    const textToSend = (customText || inputPrompt).trim();
+    if (!textToSend || isLoading) return;
+
+    const latestMessages = messagesRef.current;
+
+    // Capture full valid conversation history BEFORE appending current turn
+    const historySnapshot = buildOutgoingChatHistory(latestMessages);
+
+    // Auto-update title on first question if not renamed
+    let effectiveTitle = currentSessionTitle;
+    if (latestMessages.filter(m => m.role === 'user').length === 0 && currentSessionTitle === 'استشارة شرعية جديدة') {
+      effectiveTitle = textToSend.length > 55 ? textToSend.substring(0, 52) + '...' : textToSend;
+      setCurrentSessionTitle(effectiveTitle);
+    }
+
+    const activeLessonContext = (linkToLessonContext && currentLesson) ? {
+      doorTitle,
+      lessonTitle: currentLesson.title,
+      centralRule: currentLesson.centralRule,
+    } : undefined;
+
+    const userMsg: ScholarMessage = {
+      id: `user-${Date.now()}`,
+      role: 'user',
+      content: textToSend,
+      timestamp: new Date().toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' }),
+      contextLessonId: linkToLessonContext ? currentLesson?.id : undefined,
+    };
+
+    const assistantMsgId = `assistant-${Date.now()}`;
+    const initialAssistantMsg: ScholarMessage = {
+      id: assistantMsgId,
+      role: 'assistant',
+      content: '',
+      timestamp: new Date().toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' }),
+      mode: selectedMode,
+      retryPrompt: textToSend,
+    };
+
+    const nextMessages = [...latestMessages, userMsg, initialAssistantMsg];
+    messagesRef.current = nextMessages;
+    setMessages(nextMessages);
+    setLastActiveSessionId(currentSessionId);
+    setInputPrompt('');
+
+    await executeScholarRequest(
+      assistantMsgId,
+      textToSend,
+      historySnapshot,
+      effectiveTitle,
+      activeLessonContext
+    );
+  };
+
+  const handleRetryMessage = async (failedMsgId: string, promptToRetry: string) => {
+    const cleanPrompt = promptToRetry.trim();
+    if (!cleanPrompt || isLoading) return;
+
+    const latestMessages = messagesRef.current;
+    const failedIdx = latestMessages.findIndex(m => m.id === failedMsgId);
+
+    // Build history up to the turn being retried, excluding the failed assistant card and its immediate user prompt
+    let sliceEnd = failedIdx !== -1 ? failedIdx : latestMessages.length;
+    if (sliceEnd > 0 && latestMessages[sliceEnd - 1]?.role === 'user') {
+      sliceEnd -= 1;
+    }
+    const historySnapshot = buildOutgoingChatHistory(latestMessages.slice(0, sliceEnd));
+
+    const activeLessonContext = (linkToLessonContext && currentLesson) ? {
+      doorTitle,
+      lessonTitle: currentLesson.title,
+      centralRule: currentLesson.centralRule,
+    } : undefined;
+
+    const resetMessages = latestMessages.map(m =>
+      m.id === failedMsgId
+        ? {
+            ...m,
+            content: '',
+            sources: [],
+            isError: false,
+            mode: selectedMode,
+            timestamp: new Date().toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' }),
+            retryPrompt: cleanPrompt,
+          }
+        : m
+    );
+    messagesRef.current = resetMessages;
+    setMessages(resetMessages);
+
+    await executeScholarRequest(
+      failedMsgId,
+      cleanPrompt,
+      historySnapshot,
+      currentSessionTitle,
+      activeLessonContext
+    );
   };
 
   const quickPrompts = [
@@ -816,6 +1097,7 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
             volume={volume}
             isMuted={isMuted}
             activeReadingTitle={activeReadingTitle}
+            segmentProgress={segmentProgress}
             onPlayLatest={handlePlayLatest}
             onPlayEntireSession={handlePlayEntireSession}
             onTogglePlayPause={handleTogglePlayPause}
@@ -868,7 +1150,24 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
             </div>
           )}
           
-          {messages.map((msg) => (
+          {messages.map((msg, msgIdx) => {
+            const isFailedResponse =
+              msg.role === 'assistant' &&
+              (Boolean(msg.isError) ||
+                TRANSIENT_ERROR_PREFIXES.some((prefix) => (msg.content || '').trim().startsWith(prefix)));
+
+            // Find the question to retry: stored retryPrompt or nearest preceding user message
+            let promptForRetry = msg.retryPrompt;
+            if (!promptForRetry && isFailedResponse) {
+              for (let j = msgIdx - 1; j >= 0; j--) {
+                if (messages[j]?.role === 'user' && messages[j].content?.trim()) {
+                  promptForRetry = messages[j].content;
+                  break;
+                }
+              }
+            }
+
+            return (
             <div key={msg.id} className="w-full">
               
               {/* USER Message */}
@@ -888,20 +1187,28 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
               ) : (
                 
                 /* ASSISTANT Message: EXPANSIVE SCHOLARLY READING BOARD */
-                <article className="w-full rounded-3xl bg-white border border-stone-200/90 shadow-xl shadow-stone-900/5 overflow-hidden transition-all">
+                <article className={`w-full rounded-3xl bg-white shadow-xl shadow-stone-900/5 overflow-hidden transition-all border ${
+                  isFailedResponse ? 'border-rose-300/90' : 'border-stone-200/90'
+                }`}>
                   
                   {/* Top Bar of the Answer Board */}
-                  <div className="px-6 sm:px-10 py-4 bg-gradient-to-r from-amber-50/90 via-white to-amber-50/50 border-b border-amber-100 flex items-center justify-between">
+                  <div className={`px-6 sm:px-10 py-4 border-b flex items-center justify-between ${
+                    isFailedResponse
+                      ? 'bg-gradient-to-r from-rose-50/90 via-white to-amber-50/40 border-rose-100'
+                      : 'bg-gradient-to-r from-amber-50/90 via-white to-amber-50/50 border-amber-100'
+                  }`}>
                     <div className="flex items-center gap-3">
-                      <div className="w-8 h-8 rounded-xl bg-amber-600 text-white flex items-center justify-center shadow-xs">
+                      <div className={`w-8 h-8 rounded-xl text-white flex items-center justify-center shadow-xs ${
+                        isFailedResponse ? 'bg-rose-600' : 'bg-amber-600'
+                      }`}>
                         <Bot className="w-4 h-4" />
                       </div>
                       <div>
                         <h3 className="font-amiri font-bold text-lg sm:text-xl text-stone-900">
-                          بيان وتأصيل العالم الشرعي
+                          {isFailedResponse ? 'تعثر مؤقت في جلب الجواب' : 'بيان وتأصيل العالم الشرعي'}
                         </h3>
                       </div>
-                      {msg.mode && (
+                      {msg.mode && !isFailedResponse && (
                         <span className="text-xs font-bold px-2.5 py-0.5 rounded-lg bg-white text-amber-900 border border-amber-200/80 shadow-2xs">
                           {msg.mode.includes('thinking') ? 'استنباط عميق' : msg.mode.includes('search') ? 'بحث وتوثيق معتمد' : 'حوار مدارسة'}
                         </span>
@@ -909,8 +1216,20 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
                     </div>
 
                     <div className="flex items-center gap-2">
+                      {isFailedResponse && promptForRetry && (
+                        <button
+                          onClick={() => handleRetryMessage(msg.id, promptForRetry!)}
+                          disabled={isLoading}
+                          title="إعادة إرسال نفس السؤال دون الحاجة لكتابته مجدداً"
+                          className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold transition-all shadow-xs cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>إعادة المحاولة</span>
+                        </button>
+                      )}
+
                       {/* Audio Recitation Button for this specific message */}
-                      {msg.content && msg.content.trim().length > 0 && (
+                      {!isFailedResponse && msg.content && msg.content.trim().length > 0 && (
                         <button
                           onClick={() => handlePlayAudioText(msg.content, 'تلاوة هذا البيان الفقهي', msg.id)}
                           disabled={isLoadingAudio}
@@ -937,23 +1256,25 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
                         </button>
                       )}
 
-                      <button
-                        onClick={() => handleCopyText(msg.content, msg.id)}
-                        title="نسخ البيان كاملاً"
-                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-amber-50 text-stone-700 hover:text-amber-900 border border-stone-200 hover:border-amber-300 text-xs font-bold transition-all shadow-2xs"
-                      >
-                        {copiedId === msg.id ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 text-emerald-600" />
-                            <span className="text-emerald-600">تم النسخ</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5 text-stone-500" />
-                            <span>نسخ الجواب</span>
-                          </>
-                        )}
-                      </button>
+                      {!isFailedResponse && (
+                        <button
+                          onClick={() => handleCopyText(msg.content, msg.id)}
+                          title="نسخ البيان كاملاً"
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-amber-50 text-stone-700 hover:text-amber-900 border border-stone-200 hover:border-amber-300 text-xs font-bold transition-all shadow-2xs"
+                        >
+                          {copiedId === msg.id ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              <span className="text-emerald-600">تم النسخ</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5 text-stone-500" />
+                              <span>نسخ الجواب</span>
+                            </>
+                          )}
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -986,6 +1307,23 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
                       )}
                     </div>
 
+                    {/* Retry Action Bar on Error */}
+                    {isFailedResponse && promptForRetry && (
+                      <div className="mt-6 p-4 rounded-2xl bg-rose-50/80 border border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <p className="text-xs sm:text-sm font-tajawal font-bold text-rose-900">
+                          لم تكتمل الإجابة بسبب عارض مؤقت؛ سؤالك محفوظ ويمكنك إعادة إرساله بضغطة واحدة.
+                        </p>
+                        <button
+                          onClick={() => handleRetryMessage(msg.id, promptForRetry!)}
+                          disabled={isLoading}
+                          className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-500 hover:to-amber-600 disabled:opacity-50 text-white font-bold text-xs sm:text-sm shadow-sm transition-all active:scale-95 shrink-0 cursor-pointer"
+                        >
+                          <RotateCcw className="w-4 h-4" />
+                          <span>إعادة المحاولة الآن</span>
+                        </button>
+                      </div>
+                    )}
+
                     {/* Grounding Web Sources */}
                     {msg.sources && msg.sources.length > 0 && (
                       <div className="mt-10 pt-6 border-t-2 border-stone-100 space-y-3">
@@ -1013,7 +1351,8 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
                 </article>
               )}
             </div>
-          ))}
+            );
+          })}
 
           <div ref={messagesEndRef} />
         </div>
