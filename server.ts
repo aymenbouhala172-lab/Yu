@@ -28,6 +28,7 @@ app.use((req, res, next) => {
 
 // Initialize Gemini Client
 let ai: GoogleGenAI | null = null;
+let ttsAi: GoogleGenAI | null = null;
 function getGeminiClient(): GoogleGenAI | null {
   if (!ai) {
     const apiKey = process.env.GEMINI_API_KEY;
@@ -47,36 +48,144 @@ function getGeminiClient(): GoogleGenAI | null {
   return ai;
 }
 
+// Dedicated v1beta client for TTS (speechConfig requires v1beta on @google/genai >= 3.0.0)
+function getTtsGeminiClient(): GoogleGenAI | null {
+  if (!ttsAi) {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      console.warn('GEMINI_API_KEY is not set in environment.');
+      return null;
+    }
+    ttsAi = new GoogleGenAI({
+      apiKey: apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return ttsAi;
+}
+
 // Health Check
 app.get('/api/health', (req: Request, res: Response) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
-// Helper to check if an error is transient (HTTP 503 UNAVAILABLE / high demand, HTTP 429 RESOURCE_EXHAUSTED, etc.)
-function isTransientOrQuotaError(err: any): boolean {
+// Helper to check if an error is an auth/key configuration error
+function isAuthOrKeyError(err: any): boolean {
   if (!err) return false;
   const status = err.status || err.code || err.statusCode;
   const message = String(err.message || err.details || (typeof err === 'object' ? JSON.stringify(err) : err) || '');
+  return (
+    status === 401 ||
+    status === 403 ||
+    message.includes('API_KEY_INVALID') ||
+    message.includes('PERMISSION_DENIED') ||
+    message.includes('API key not valid')
+  );
+}
+
+// Helper to check if an error is transient (HTTP 503 UNAVAILABLE / quota / network / timeout / model 404)
+function isTransientOrQuotaError(err: any): boolean {
+  if (!err) return false;
+  if (isAuthOrKeyError(err)) return false;
+  const status = err.status || err.code || err.statusCode;
+  const message = String(err.message || err.details || (typeof err === 'object' ? JSON.stringify(err) : err) || '').toLowerCase();
   return (
     status === 429 ||
     status === 503 ||
     status === 500 ||
     status === 502 ||
     status === 504 ||
+    status === 404 ||
     status === 'RESOURCE_EXHAUSTED' ||
     status === 'UNAVAILABLE' ||
     status === 'Service Unavailable' ||
+    status === 'NOT_FOUND' ||
     message.includes('429') ||
     message.includes('503') ||
-    message.includes('RESOURCE_EXHAUSTED') ||
-    message.includes('UNAVAILABLE') ||
+    message.includes('502') ||
+    message.includes('504') ||
+    message.includes('404') ||
+    message.includes('not_found') ||
+    message.includes('resource_exhausted') ||
+    message.includes('unavailable') ||
     message.includes('high demand') ||
     message.includes('quota') ||
     message.includes('rate-limit') ||
     message.includes('rate limit') ||
     message.includes('overloaded') ||
-    message.includes('temporarily unavailable')
+    message.includes('temporarily unavailable') ||
+    message.includes('fetch failed') ||
+    message.includes('timeout') ||
+    message.includes('timed out') ||
+    message.includes('econnreset') ||
+    message.includes('etimedout') ||
+    message.includes('network')
   );
+}
+
+// Promise timeout helper that clears its timer cleanly
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label = 'Gemini request'): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+// Per-model temporary cooldown map when Free Tier quota (429) is exhausted
+const modelCooldownUntil = new Map<string, number>();
+
+function isQuotaExhaustedError(err: any): boolean {
+  if (!err) return false;
+  const status = err.status || err.code || err.statusCode;
+  const message = String(err.message || err.details || (typeof err === 'object' ? JSON.stringify(err) : err) || '').toLowerCase();
+  return (
+    status === 429 ||
+    status === 'RESOURCE_EXHAUSTED' ||
+    message.includes('429') ||
+    message.includes('resource_exhausted') ||
+    message.includes('quota exceeded')
+  );
+}
+
+function isModelCoolingDown(model: string): boolean {
+  const until = modelCooldownUntil.get(model);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelCooldownUntil.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function markModelCooldownIfQuota(model: string, err: any): void {
+  if (!isQuotaExhaustedError(err)) return;
+  const raw = String(err?.message || err?.details || (typeof err === 'object' ? JSON.stringify(err) : err) || '');
+  const isPerDay = /perday|per day|requests per day/i.test(raw);
+  const retryDelayMatch = raw.match(/"retryDelay"\s*:\s*"([0-9]+)s"/i);
+  let cooldownMs = isPerDay ? 30 * 60 * 1000 : 30 * 1000;
+  if (retryDelayMatch && retryDelayMatch[1]) {
+    const parsedSec = parseInt(retryDelayMatch[1], 10);
+    if (Number.isFinite(parsedSec) && parsedSec > 0) {
+      cooldownMs = Math.min(Math.max(parsedSec * 1000, 15 * 1000), 60 * 60 * 1000);
+    }
+  }
+  modelCooldownUntil.set(model, Date.now() + cooldownMs);
 }
 
 // System Prompt for the AI Islamic Scholar & Mentor (العالم والمُعلّم الشرعي والمفكر المتمكن)
@@ -225,82 +334,139 @@ app.post('/api/ai/scholarly-consultation/stream', async (req: Request, res: Resp
     });
   }
 
-  // Set SSE streaming headers
+  // Set SSE streaming headers and send initial heartbeat immediately to prevent proxy idle drops
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
+  res.write(': connected\n\n');
 
   const contents = buildGeminiContents(prompt, chatHistory, lessonContext);
-  const modelsToTry = ['gemini-3.7-flash', 'gemini-3.1-flash-lite'];
+  const baseAttempts = [
+    { model: 'gemini-4-hydrogen', useTools: mode === 'search', useThinking: mode !== 'search', delayMs: 0, timeoutMs: mode === 'search' ? 16000 : 24000, variant: 'stream' as const },
+    { model: 'gemini-3.1-flash-lite', useTools: false, useThinking: false, delayMs: 0, timeoutMs: 20000, variant: 'fallback' as const },
+    { model: 'gemini-3.1-flash-lite', useTools: false, useThinking: false, delayMs: 900, timeoutMs: 20000, variant: 'fallback' as const },
+  ];
+  const activeAttempts = baseAttempts.filter(a => !isModelCoolingDown(a.model));
+  const attempts = activeAttempts.length > 0 ? activeAttempts : baseAttempts;
 
-  for (let i = 0; i < modelsToTry.length; i++) {
-    const currentModel = modelsToTry[i];
+  const heartbeat = setInterval(() => {
     try {
-      const config: any = {
-        systemInstruction: buildScholarSystemInstruction(
-          mode,
-          lessonContext,
-          sessionTitle,
-          i === 0 ? 'stream' : 'fallback'
-        ),
-      };
-
-      if (mode === 'thinking' && currentModel === 'gemini-3.7-flash') {
-        config.thinkingConfig = {
-          thinkingLevel: ThinkingLevel.LOW,
-        };
-      } else if (mode === 'search' && currentModel === 'gemini-3.7-flash') {
-        config.tools = [{ googleSearch: {} }];
+      if (!res.writableEnded) {
+        res.write(': ping\n\n');
       }
+    } catch {
+      // ignore write errors after close
+    }
+  }, 4000);
 
-      const streamResponse = await client.models.generateContentStream({
-        model: currentModel,
-        contents,
-        config,
-      });
+  try {
+    let lastStreamErr: any = null;
+    for (let i = 0; i < attempts.length; i++) {
+      const attempt = attempts[i];
+      if (i > 0 && isModelCoolingDown(attempt.model)) continue;
+      let hasEmittedContent = false;
+      try {
+        if (attempt.delayMs > 0) {
+          await new Promise(resolve => setTimeout(resolve, attempt.delayMs));
+        }
 
-      const accumulatedSources: any[] = [];
+        const config: any = {
+          systemInstruction: buildScholarSystemInstruction(
+            mode,
+            lessonContext,
+            sessionTitle,
+            attempt.variant
+          ),
+        };
 
-      for await (const chunk of streamResponse) {
-        const textChunk = chunk.text || '';
-        const grounding = chunk.candidates?.[0]?.groundingMetadata?.groundingChunks;
-        if (grounding && Array.isArray(grounding)) {
-          for (const c of grounding) {
-            if (c.web?.uri) {
-              accumulatedSources.push({
-                title: c.web.title || 'مصدر توثيقي معتمد',
-                uri: c.web.uri,
-              });
+        if (attempt.useThinking) {
+          config.thinkingConfig = {
+            thinkingLevel: ThinkingLevel.LOW,
+          };
+        } else if (attempt.useTools) {
+          config.tools = [{ googleSearch: {} }];
+        }
+
+        const streamResponse = await withTimeout(
+          client.models.generateContentStream({
+            model: attempt.model,
+            contents,
+            config,
+          }),
+          attempt.timeoutMs,
+          `Stream init (${attempt.model})`
+        );
+
+        const accumulatedSources: any[] = [];
+        const iterator = streamResponse[Symbol.asyncIterator]();
+
+        while (true) {
+          const nextStep = await withTimeout(
+            iterator.next(),
+            hasEmittedContent ? 25000 : attempt.timeoutMs,
+            `Stream chunk (${attempt.model})`
+          );
+          if (nextStep.done) break;
+          const chunk = nextStep.value;
+
+          const textChunk = chunk.text || '';
+          const grounding = chunk.candidates?.[0]?.groundingMetadata?.groundingChunks;
+          if (grounding && Array.isArray(grounding)) {
+            for (const c of grounding) {
+              if (c.web?.uri) {
+                accumulatedSources.push({
+                  title: c.web.title || 'مصدر توثيقي معتمد',
+                  uri: c.web.uri,
+                });
+              }
             }
+          }
+
+          if (textChunk) {
+            hasEmittedContent = true;
+            res.write(`data: ${JSON.stringify({ text: textChunk })}\n\n`);
           }
         }
 
-        if (textChunk) {
-          res.write(`data: ${JSON.stringify({ text: textChunk })}\n\n`);
+        if (!hasEmittedContent) {
+          throw new Error(`Empty stream from ${attempt.model}`);
+        }
+
+        if (accumulatedSources.length > 0) {
+          res.write(`data: ${JSON.stringify({ sources: accumulatedSources })}\n\n`);
+        }
+
+        res.write('data: [DONE]\n\n');
+        return res.end();
+      } catch (error: any) {
+        lastStreamErr = error;
+        markModelCooldownIfQuota(attempt.model, error);
+        if (hasEmittedContent) {
+          res.write('data: [DONE]\n\n');
+          return res.end();
+        }
+        if (i < attempts.length - 1 && !isAuthOrKeyError(error)) {
+          continue;
         }
       }
-
-      if (accumulatedSources.length > 0) {
-        res.write(`data: ${JSON.stringify({ sources: accumulatedSources })}\n\n`);
-      }
-
-      res.write('data: [DONE]\n\n');
-      return res.end();
-    } catch (error: any) {
-      if (i < modelsToTry.length - 1 && isTransientOrQuotaError(error)) {
-        // Silently cascade to next resilient model
-        continue;
-      }
-      res.write(`data: ${JSON.stringify({ error: 'عذراً، حدث تعثر مؤقت في معالجة الاستفسار. يرجى إعادة طرح السؤال.' })}\n\n`);
-      res.write('data: [DONE]\n\n');
-      return res.end();
     }
+
+    const errMsg = isAuthOrKeyError(lastStreamErr)
+      ? 'مفتاح الذكاء الاصطناعي (GEMINI_API_KEY) غير صالح أو غير مفعل. يرجى مراجعة الإعدادات.'
+      : isQuotaExhaustedError(lastStreamErr)
+        ? 'تم استهلاك الحصة المجانية المؤقتة لمحرك الذكاء الاصطناعي. يرجى المحاولة بعد قليل أو تفعيل مفتاح مدفوع في الإعدادات.'
+        : 'عذراً، حدث تعثر مؤقت في معالجة الاستفسار. يمكنك الضغط على «إعادة المحاولة» دون إعادة كتابة سؤالك.';
+    res.write(`data: ${JSON.stringify({ error: errMsg })}\n\n`);
+    res.write('data: [DONE]\n\n');
+    return res.end();
+  } finally {
+    clearInterval(heartbeat);
   }
 });
 
-// Scholarly Consultation Endpoint (Non-streaming fallback, optimized for speed)
+// Scholarly Consultation Endpoint (Non-streaming fallback, optimized for reliability)
 app.post('/api/ai/scholarly-consultation', async (req: Request, res: Response) => {
   const { prompt, mode = 'thinking', lessonContext, chatHistory = [], sessionTitle } = req.body;
 
@@ -318,126 +484,94 @@ app.post('/api/ai/scholarly-consultation', async (req: Request, res: Response) =
   }
 
   const contents = buildGeminiContents(prompt, chatHistory, lessonContext);
+  const baseNonStreamAttempts = [
+    { model: 'gemini-4-hydrogen', useTools: mode === 'search', useThinking: mode !== 'search', delayMs: 0, timeoutMs: mode === 'search' ? 18000 : 28000, variant: 'standard' as const, modeTag: mode },
+    { model: 'gemini-3.1-flash-lite', useTools: false, useThinking: false, delayMs: 0, timeoutMs: 22000, variant: 'fallback' as const, modeTag: `${mode}-resilient` },
+    { model: 'gemini-3.1-flash-lite', useTools: false, useThinking: false, delayMs: 900, timeoutMs: 22000, variant: 'fallback' as const, modeTag: `${mode}-resilient` },
+  ];
+  const activeNonStream = baseNonStreamAttempts.filter(a => !isModelCoolingDown(a.model));
+  const nonStreamAttempts = activeNonStream.length > 0 ? activeNonStream : baseNonStreamAttempts;
 
-  try {
-    if (mode === 'thinking') {
-      // High-speed reasoning with ThinkingLevel.LOW
-      try {
-        const response = await client.models.generateContent({
-          model: 'gemini-3.7-flash',
-          contents: contents,
-          config: {
-            systemInstruction: buildScholarSystemInstruction('thinking', lessonContext, sessionTitle, 'standard'),
-            thinkingConfig: {
-              thinkingLevel: ThinkingLevel.LOW,
-            },
-          },
-        });
-
-        return res.json({
-          reply: response.text || 'بارك الله فيك، تم استخراج الجواب المؤصل.',
-          mode: 'thinking',
-        });
-      } catch (err: any) {
-        if (isTransientOrQuotaError(err)) {
-          const fallbackResponse = await client.models.generateContent({
-            model: 'gemini-3.1-flash-lite',
-            contents: contents,
-            config: {
-              systemInstruction: buildScholarSystemInstruction('thinking', lessonContext, sessionTitle, 'fallback'),
-            },
-          });
-          return res.json({
-            reply: fallbackResponse.text || 'بارك الله فيك، تم استخراج الجواب المؤصل.',
-            mode: 'thinking-resilient',
-          });
-        }
-        throw err;
+  let lastError: any = null;
+  for (let i = 0; i < nonStreamAttempts.length; i++) {
+    const attempt = nonStreamAttempts[i];
+    if (i > 0 && isModelCoolingDown(attempt.model)) continue;
+    try {
+      if (attempt.delayMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, attempt.delayMs));
       }
-    } else if (mode === 'search') {
-      // Search Grounding with gemini-3.7-flash
-      try {
-        const response = await client.models.generateContent({
-          model: 'gemini-3.7-flash',
-          contents: contents,
-          config: {
-            systemInstruction: buildScholarSystemInstruction('search', lessonContext, sessionTitle, 'standard'),
-            tools: [{ googleSearch: {} }],
-          },
-        });
 
+      const config: any = {
+        systemInstruction: buildScholarSystemInstruction(
+          mode,
+          lessonContext,
+          sessionTitle,
+          attempt.variant
+        ),
+      };
+
+      if (attempt.useThinking) {
+        config.thinkingConfig = {
+          thinkingLevel: ThinkingLevel.LOW,
+        };
+      } else if (attempt.useTools) {
+        config.tools = [{ googleSearch: {} }];
+      }
+
+      const response = await withTimeout(
+        client.models.generateContent({
+          model: attempt.model,
+          contents,
+          config,
+        }),
+        attempt.timeoutMs,
+        `Consultation (${attempt.model})`
+      );
+
+      let sources: any[] = [];
+      if (mode === 'search') {
         const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-        const sources = chunks
+        sources = chunks
           .filter((c: any) => c.web?.uri)
           .map((c: any) => ({
             title: c.web.title || 'مصدر توثيقي',
             uri: c.web.uri,
           }));
-
-        return res.json({
-          reply: response.text || 'تم التوثيق والتحري الشرعي.',
-          sources,
-          mode: 'search',
-        });
-      } catch (err: any) {
-        if (isTransientOrQuotaError(err)) {
-          const fallback = await client.models.generateContent({
-            model: 'gemini-3.1-flash-lite',
-            contents: contents,
-            config: {
-              systemInstruction: buildScholarSystemInstruction('search', lessonContext, sessionTitle, 'fallback'),
-            },
-          });
-          return res.json({
-            reply: fallback.text || 'تمت الإجابة الشرعية.',
-            sources: [
-              { title: 'القرآن الكريم والتفاسير المعتمدة', uri: 'https://quran.ksu.edu.sa' },
-              { title: 'الموسوعة الحديثية والفقهية - الدرر السنية', uri: 'https://dorar.net' },
-            ],
-            mode: 'search-fallback',
-          });
+        if (sources.length === 0 && !attempt.useTools) {
+          sources = [
+            { title: 'القرآن الكريم والتفاسير المعتمدة', uri: 'https://quran.ksu.edu.sa' },
+            { title: 'الموسوعة الحديثية والفقهية - الدرر السنية', uri: 'https://dorar.net' },
+          ];
         }
-        throw err;
       }
-    } else {
-      // Fast Pedagogical / Conversational Mode
-      try {
-        const response = await client.models.generateContent({
-          model: 'gemini-3.7-flash',
-          contents: contents,
-          config: {
-            systemInstruction: buildScholarSystemInstruction('fast', lessonContext, sessionTitle, 'standard'),
-          },
-        });
 
-        return res.json({
-          reply: response.text || 'نفع الله بك وزادك علماً.',
-          mode: 'fast',
-        });
-      } catch (err: any) {
-        if (isTransientOrQuotaError(err)) {
-          const fallback = await client.models.generateContent({
-            model: 'gemini-3.1-flash-lite',
-            contents: contents,
-            config: {
-              systemInstruction: buildScholarSystemInstruction('fast', lessonContext, sessionTitle, 'fallback'),
-            },
-          });
-          return res.json({
-            reply: fallback.text || 'نفع الله بك وزادك علماً.',
-            mode: 'fast-resilient',
-          });
-        }
-        throw err;
+      const replyText = response.text?.trim();
+      if (!replyText) {
+        throw new Error(`Empty response from ${attempt.model}`);
       }
+
+      return res.json({
+        reply: replyText,
+        ...(mode === 'search' ? { sources } : {}),
+        mode: attempt.modeTag,
+      });
+    } catch (err: any) {
+      lastError = err;
+      markModelCooldownIfQuota(attempt.model, err);
+      if (i < nonStreamAttempts.length - 1 && !isAuthOrKeyError(err)) {
+        continue;
+      }
+      break;
     }
-  } catch (error: any) {
-    console.error('API /scholarly-consultation error:', error?.message || error);
-    return res.status(500).json({
-      error: 'حدث تعثر في معالجة السؤال. يرجى إعادة طرح السؤال وسيقوم الشيخ بالإجابة مباشرة.',
-      details: error?.message || 'Server Error',
-    });
   }
+
+  return res.status(isQuotaExhaustedError(lastError) ? 429 : 500).json({
+    error: isAuthOrKeyError(lastError)
+      ? 'مفتاح الذكاء الاصطناعي (GEMINI_API_KEY) غير صالح أو غير مفعل.'
+      : isQuotaExhaustedError(lastError)
+        ? 'تم استهلاك الحصة المجانية المؤقتة لمحرك الذكاء الاصطناعي. يرجى المحاولة بعد قليل أو استخدام مفتاح مفوّض في الإعدادات.'
+        : 'حدث تعثر مؤقت في معالجة السؤال. يرجى الضغط على «إعادة المحاولة» وسيقوم الشيخ بالإجابة مباشرة.',
+  });
 });
 
 // Dynamic Question Generator
@@ -446,7 +580,7 @@ app.post('/api/ai/generate-question', async (req: Request, res: Response) => {
   const client = getGeminiClient();
 
   const fallbackQuestion = {
-    question: centralRule 
+    question: centralRule
       ? `وفق الضابط الشرعي المقرّر: «${centralRule}»، ما هو التطبيق الأصولي الصحيح؟`
       : `ما هو الأصل المعتمد في دراسة ${lessonTitle || 'هذا الباب'}؟`,
     options: [
@@ -483,34 +617,49 @@ app.post('/api/ai/generate-question', async (req: Request, res: Response) => {
 `;
 
   try {
-    const response = await client.models.generateContent({
-      model: 'gemini-3.7-flash',
-      contents: prompt,
-      config: {
-        responseMimeType: 'application/json',
-      },
-    });
-
-    const parsed = JSON.parse(response.text || '{}');
-    if (parsed && parsed.question && Array.isArray(parsed.options) && parsed.options.length >= 2) {
-      return res.json(parsed);
-    }
-    return res.json(fallbackQuestion);
-  } catch (err: any) {
-    if (isTransientOrQuotaError(err)) {
-      try {
-        const secondaryResponse = await client.models.generateContent({
-          model: 'gemini-3.1-flash-lite',
+    if (!isModelCoolingDown('gemini-4-hydrogen')) {
+      const response = await withTimeout(
+        client.models.generateContent({
+          model: 'gemini-4-hydrogen',
           contents: prompt,
           config: {
             responseMimeType: 'application/json',
+            thinkingConfig: {
+              thinkingLevel: ThinkingLevel.LOW,
+            },
           },
-        });
+        }),
+        18000,
+        'Question generation (gemini-4-hydrogen)'
+      );
+
+      const parsed = JSON.parse(response.text || '{}');
+      if (parsed && parsed.question && Array.isArray(parsed.options) && parsed.options.length >= 2) {
+        return res.json(parsed);
+      }
+      return res.json(fallbackQuestion);
+    }
+    throw new Error('Primary model in cooldown');
+  } catch (err: any) {
+    markModelCooldownIfQuota('gemini-4-hydrogen', err);
+    if (isTransientOrQuotaError(err) || isModelCoolingDown('gemini-4-hydrogen')) {
+      try {
+        const secondaryResponse = await withTimeout(
+          client.models.generateContent({
+            model: 'gemini-3.1-flash-lite',
+            contents: prompt,
+            config: {
+              responseMimeType: 'application/json',
+            },
+          }),
+          20000,
+          'Question generation (fallback)'
+        );
         const parsed = JSON.parse(secondaryResponse.text || '{}');
         if (parsed && parsed.question && Array.isArray(parsed.options) && parsed.options.length >= 2) {
           return res.json(parsed);
         }
-      } catch (secondaryErr: any) {
+      } catch {
         // Fall through to fallbackQuestion
       }
     }
@@ -569,7 +718,7 @@ app.post('/api/ai/tts-recitation', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'الرجاء توفير النص المراد تلاوته أو قراءته.' });
   }
 
-  const client = getGeminiClient();
+  const client = getTtsGeminiClient();
   if (!client) {
     return res.status(500).json({ error: 'مفتاح الذكاء الاصطناعي (GEMINI_API_KEY) غير مهيأ.' });
   }

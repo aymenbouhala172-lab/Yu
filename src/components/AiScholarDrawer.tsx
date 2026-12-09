@@ -664,10 +664,52 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
     setIsLoading(true);
     let accumulatedText = '';
 
+    const runStandardFallback = async () => {
+      const fallbackController = new AbortController();
+      const fallbackTimer = setTimeout(() => fallbackController.abort(), 45000);
+      try {
+        const fallbackRes = await fetch('/api/ai/scholarly-consultation', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: fallbackController.signal,
+          body: JSON.stringify({
+            prompt: textToSend,
+            mode: selectedMode,
+            sessionTitle: effectiveTitle,
+            lessonContext: activeLessonContext,
+            chatHistory: historySnapshot,
+          }),
+        });
+        const rawText = await fallbackRes.text();
+        let fallbackData: any = {};
+        try {
+          fallbackData = rawText ? JSON.parse(rawText) : {};
+        } catch {
+          fallbackData = {};
+        }
+        const isErrReply = !fallbackRes.ok || (!fallbackData.reply && Boolean(fallbackData.error)) || !fallbackData.reply;
+        setMessages(prev =>
+          prev.map(m => (m.id === targetAssistantMsgId ? {
+            ...m,
+            content: fallbackData.reply || fallbackData.error || 'عذراً، حدث تعثر مؤقت في معالجة الاستفسار. يمكنك الضغط على «إعادة المحاولة» بالأسفل دون إعادة كتابة سؤالك.',
+            sources: fallbackData.sources || [],
+            isError: isErrReply,
+            retryPrompt: isErrReply ? textToSend : undefined,
+          } : m))
+        );
+      } finally {
+        clearTimeout(fallbackTimer);
+      }
+    };
+
+    const streamController = new AbortController();
+    const streamTimer = setTimeout(() => streamController.abort(), 55000);
+
     try {
       const response = await fetch('/api/ai/scholarly-consultation/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: streamController.signal,
         body: JSON.stringify({
           prompt: textToSend,
           mode: selectedMode,
@@ -678,14 +720,13 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
       });
 
       if (!response.ok || !response.body) {
-        throw new Error('Streaming failed, fallback to standard');
+        throw new Error(`Streaming failed (${response.status}), fallback to standard`);
       }
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
       let accumulatedSources: any[] = [];
-      let streamReturnedError = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -697,6 +738,7 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
 
         for (const event of events) {
           const trimmed = event.trim();
+          if (!trimmed || trimmed.startsWith(':')) continue;
           if (trimmed.startsWith('data: ')) {
             const dataContent = trimmed.substring(6).trim();
             if (dataContent === '[DONE]') continue;
@@ -720,75 +762,26 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
                 );
               }
               if (parsed.error && !accumulatedText) {
-                streamReturnedError = true;
-                accumulatedText = parsed.error;
-                setMessages(prev =>
-                  prev.map(m => (m.id === targetAssistantMsgId ? {
-                    ...m,
-                    content: accumulatedText,
-                    isError: true,
-                    retryPrompt: textToSend,
-                  } : m))
-                );
+                throw new Error(parsed.error);
               }
-            } catch (jsonErr) {
-              console.warn('Failed to parse SSE JSON line:', dataContent, jsonErr);
+            } catch (jsonErr: any) {
+              if (jsonErr instanceof SyntaxError) {
+                console.warn('Failed to parse SSE JSON line:', dataContent, jsonErr);
+              } else {
+                throw jsonErr;
+              }
             }
           }
         }
       }
 
-      // If empty after stream, try fallback with the exact same historySnapshot
-      if (!accumulatedText.trim() && !streamReturnedError) {
-        const fallbackRes = await fetch('/api/ai/scholarly-consultation', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            prompt: textToSend,
-            mode: selectedMode,
-            sessionTitle: effectiveTitle,
-            lessonContext: activeLessonContext,
-            chatHistory: historySnapshot,
-          }),
-        });
-        const fallbackData = await fallbackRes.json();
-        const isErrReply = !fallbackRes.ok || (!fallbackData.reply && Boolean(fallbackData.error));
-        setMessages(prev =>
-          prev.map(m => (m.id === targetAssistantMsgId ? {
-            ...m,
-            content: fallbackData.reply || fallbackData.error || 'بارك الله فيك ونفع بك.',
-            sources: fallbackData.sources || [],
-            isError: isErrReply,
-            retryPrompt: isErrReply ? textToSend : undefined,
-          } : m))
-        );
+      if (!accumulatedText.trim()) {
+        await runStandardFallback();
       }
-    } catch (err) {
-      console.error('Streaming error, falling back to standard endpoint:', err);
+    } catch {
       try {
-        const fallbackRes = await fetch('/api/ai/scholarly-consultation', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            prompt: textToSend,
-            mode: selectedMode,
-            sessionTitle: effectiveTitle,
-            lessonContext: activeLessonContext,
-            chatHistory: historySnapshot,
-          }),
-        });
-        const fallbackData = await fallbackRes.json();
-        const isErrReply = !fallbackRes.ok || (!fallbackData.reply && Boolean(fallbackData.error));
-        setMessages(prev =>
-          prev.map(m => (m.id === targetAssistantMsgId ? {
-            ...m,
-            content: fallbackData.reply || fallbackData.error || 'بارك الله فيك ونفع بك.',
-            sources: fallbackData.sources || [],
-            isError: isErrReply,
-            retryPrompt: isErrReply ? textToSend : undefined,
-          } : m))
-        );
-      } catch (finalErr) {
+        await runStandardFallback();
+      } catch {
         setMessages(prev =>
           prev.map(m => (m.id === targetAssistantMsgId ? {
             ...m,
@@ -799,6 +792,7 @@ export const AiScholarDrawer: React.FC<AiScholarDrawerProps> = ({
         );
       }
     } finally {
+      clearTimeout(streamTimer);
       setIsLoading(false);
     }
   };

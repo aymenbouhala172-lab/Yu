@@ -1,7 +1,11 @@
+import { ThinkingLevel } from '@google/genai';
 import {
   setCorsHeaders,
   getGeminiClient,
   isTransientOrQuotaError,
+  isModelCoolingDown,
+  markModelCooldownIfQuota,
+  withTimeout,
 } from '../geminiHelper.js';
 
 export default async function handler(req: any, res: any) {
@@ -57,34 +61,49 @@ export default async function handler(req: any, res: any) {
 `;
 
   try {
-    const response = await client.models.generateContent({
-      model: 'gemini-3.7-flash',
-      contents: prompt,
-      config: {
-        responseMimeType: 'application/json',
-      },
-    });
-
-    const parsed = JSON.parse(response.text || '{}');
-    if (parsed && parsed.question && Array.isArray(parsed.options) && parsed.options.length >= 2) {
-      return res.status(200).json(parsed);
-    }
-    return res.status(200).json(fallbackQuestion);
-  } catch (err: any) {
-    if (isTransientOrQuotaError(err)) {
-      try {
-        const secondaryResponse = await client.models.generateContent({
-          model: 'gemini-3.1-flash-lite',
+    if (!isModelCoolingDown('gemini-4-hydrogen')) {
+      const response = await withTimeout(
+        client.models.generateContent({
+          model: 'gemini-4-hydrogen',
           contents: prompt,
           config: {
             responseMimeType: 'application/json',
+            thinkingConfig: {
+              thinkingLevel: ThinkingLevel.LOW,
+            },
           },
-        });
+        }),
+        18000,
+        'Question generation (gemini-4-hydrogen)'
+      );
+
+      const parsed = JSON.parse(response.text || '{}');
+      if (parsed && parsed.question && Array.isArray(parsed.options) && parsed.options.length >= 2) {
+        return res.status(200).json(parsed);
+      }
+      return res.status(200).json(fallbackQuestion);
+    }
+    throw new Error('Primary model in cooldown');
+  } catch (err: any) {
+    markModelCooldownIfQuota('gemini-4-hydrogen', err);
+    if (isTransientOrQuotaError(err) || isModelCoolingDown('gemini-4-hydrogen')) {
+      try {
+        const secondaryResponse = await withTimeout(
+          client.models.generateContent({
+            model: 'gemini-3.1-flash-lite',
+            contents: prompt,
+            config: {
+              responseMimeType: 'application/json',
+            },
+          }),
+          20000,
+          'Question generation (fallback)'
+        );
         const parsed = JSON.parse(secondaryResponse.text || '{}');
         if (parsed && parsed.question && Array.isArray(parsed.options) && parsed.options.length >= 2) {
           return res.status(200).json(parsed);
         }
-      } catch (secondaryErr: any) {
+      } catch {
         // Fall through to fallback
       }
     }
